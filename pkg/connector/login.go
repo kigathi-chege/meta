@@ -484,7 +484,7 @@ func (m *MetaNativeLogin) completePhoneCookieLogin(ctx context.Context, strCooki
 	if err != nil {
 		return nil, err
 	}
-	newClient.GetCookies().UpdateValues(nativeCookies.GetAll())
+	newClient.GetCookies().CopyFrom(nativeCookies)
 
 	m.historyRelogin = slices.Contains(m.User.GetUserLoginIDs(), metaid.MakeUserLoginID(nativeCookies.GetUserID()))
 	step, err := loginWithCookies(ctx, log, newClient, m.User, m.Main, nativeCookies, nativeSession)
@@ -530,7 +530,7 @@ func (m *MetaNativeLogin) proceed(ctx context.Context, userInput map[string]stri
 		return nil, err
 	}
 
-	newClient.GetCookies().UpdateValues(newCookies.GetAll())
+	newClient.GetCookies().CopyFrom(newCookies)
 
 	m.historyRelogin = slices.Contains(m.User.GetUserLoginIDs(), metaid.MakeUserLoginID(newCookies.GetUserID()))
 	step, err = loginWithCookies(ctx, log, newClient, m.User, m.Main, newCookies, m.SavedClient.MessengerLite.GetNativeSession())

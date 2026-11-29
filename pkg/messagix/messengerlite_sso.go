@@ -322,7 +322,12 @@ func (m *MessengerLiteMethods) exchangeMRegNonce(
 	newCookies := &cookies.Cookies{Platform: types.MessengerLiteAndroid}
 	newCookies.UpdateValues(make(map[cookies.MetaCookieName]string))
 	for _, raw := range authResp.SessionCookies {
-		newCookies.Set(cookies.MetaCookieName(raw.Name), raw.Value)
+		name := cookies.MetaCookieName(raw.Name)
+		if scope, ok := rawCookieScope(raw); ok {
+			newCookies.SetWithScope(name, raw.Value, scope)
+		} else {
+			newCookies.Set(name, raw.Value)
+		}
 	}
 	if !newCookies.IsLoggedIn() || newCookies.GetUserID() != expectedUID {
 		return nil, nil, fmt.Errorf("native session exchange missing valid session cookies")

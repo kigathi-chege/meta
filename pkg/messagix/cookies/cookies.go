@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -49,9 +50,22 @@ var FBRequiredCookies = []MetaCookieName{FBCookieXS, FBCookieCUser, MetaCookieDa
 var IGRequiredCookies = []MetaCookieName{IGCookieSessionID, IGCookieCSRFToken, IGCookieDSUserID}
 var IGOptionalCookies = []MetaCookieName{IGCookieRUR, IGCookieSHBID, IGCookieSHBTS, IGCookieMachineID, IGCookieDeviceID}
 
+// CookieScope is the provider-issued scope for a cookie. Cookies without a
+// scope entry are treated as unknown and are only sent back to the host that
+// originated the request they were attached to.
+type CookieScope struct {
+	Domain   string    `json:"domain,omitempty"`
+	Host     string    `json:"host,omitempty"`
+	HostOnly bool      `json:"host_only,omitempty"`
+	Path     string    `json:"path,omitempty"`
+	Secure   bool      `json:"secure,omitempty"`
+	Expires  time.Time `json:"expires,omitempty"`
+}
+
 type Cookies struct {
 	Platform types.Platform
 	values   map[MetaCookieName]string
+	scopes   map[MetaCookieName]CookieScope
 	lock     sync.RWMutex
 
 	igWWWClaim string
@@ -61,21 +75,45 @@ func (c *Cookies) UpdateValues(newValues map[MetaCookieName]string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	c.values = make(map[MetaCookieName]string)
+	c.scopes = nil
 	for k, v := range newValues {
 		c.values[MetaCookieName(k)] = v
 	}
 }
 
+type cookiesJSON struct {
+	Values map[MetaCookieName]string      `json:"values"`
+	Scopes map[MetaCookieName]CookieScope `json:"scopes,omitempty"`
+}
+
 func (c *Cookies) MarshalJSON() ([]byte, error) {
 	c.lock.RLock()
 	defer c.lock.RUnlock()
-	return json.Marshal(c.values)
+	if len(c.scopes) == 0 {
+		return json.Marshal(c.values)
+	}
+	return json.Marshal(cookiesJSON{Values: c.values, Scopes: c.scopes})
 }
 
 func (c *Cookies) UnmarshalJSON(data []byte) error {
 	c.lock.Lock()
 	defer c.lock.Unlock()
-	return json.Unmarshal(data, &c.values)
+	var values map[MetaCookieName]string
+	if err := json.Unmarshal(data, &values); err == nil {
+		c.values = values
+		c.scopes = nil
+		return nil
+	}
+	var decoded cookiesJSON
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		return err
+	}
+	c.values = decoded.Values
+	c.scopes = decoded.Scopes
+	if c.values == nil {
+		c.values = make(map[MetaCookieName]string)
+	}
+	return nil
 }
 
 func (c *Cookies) String() string {
@@ -175,7 +213,60 @@ func (c *Cookies) GetNames() []string {
 func (c *Cookies) Set(key MetaCookieName, value string) {
 	c.lock.Lock()
 	defer c.lock.Unlock()
+	if c.values == nil {
+		c.values = make(map[MetaCookieName]string)
+	}
 	c.values[key] = value
+	delete(c.scopes, key)
+}
+
+func (c *Cookies) SetWithScope(key MetaCookieName, value string, scope CookieScope) {
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	if c.values == nil {
+		c.values = make(map[MetaCookieName]string)
+	}
+	c.values[key] = value
+	if normalized, ok := normalizeCookieScope(scope); ok {
+		if c.scopes == nil {
+			c.scopes = make(map[MetaCookieName]CookieScope)
+		}
+		c.scopes[key] = normalized
+	} else {
+		delete(c.scopes, key)
+	}
+}
+
+func (c *Cookies) CopyFrom(other *Cookies) {
+	if c == nil || other == nil {
+		return
+	}
+	values, scopes, claim := other.snapshot()
+	c.lock.Lock()
+	defer c.lock.Unlock()
+	c.values = values
+	c.scopes = scopes
+	c.igWWWClaim = claim
+}
+
+func (c *Cookies) snapshot() (map[MetaCookieName]string, map[MetaCookieName]CookieScope, string) {
+	if c == nil {
+		return nil, nil, ""
+	}
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	values := make(map[MetaCookieName]string, len(c.values))
+	for key, value := range c.values {
+		values[key] = value
+	}
+	var scopes map[MetaCookieName]CookieScope
+	if len(c.scopes) > 0 {
+		scopes = make(map[MetaCookieName]CookieScope, len(c.scopes))
+		for key, scope := range c.scopes {
+			scopes[key] = scope
+		}
+	}
+	return values, scopes, c.igWWWClaim
 }
 
 func (c *Cookies) GetWWWClaim() string {
@@ -203,11 +294,25 @@ func (c *Cookies) UpdateFromResponse(r *http.Response) {
 		c.values = make(map[MetaCookieName]string)
 	}
 	now := time.Now()
-	for _, cookie := range r.Cookies() {
+	for _, rawCookie := range r.Header.Values("Set-Cookie") {
+		cookie, err := http.ParseSetCookie(rawCookie)
+		if err != nil {
+			continue
+		}
+		name := MetaCookieName(cookie.Name)
 		if cookie.MaxAge < 0 || (cookie.MaxAge == 0 && !cookie.Expires.IsZero() && cookie.Expires.Before(now)) {
-			delete(c.values, MetaCookieName(cookie.Name))
+			delete(c.values, name)
+			delete(c.scopes, name)
+			continue
+		}
+		c.values[name] = cookie.Value
+		if scope, ok := cookieScopeFromSetCookie(cookie, r, now); ok {
+			if c.scopes == nil {
+				c.scopes = make(map[MetaCookieName]CookieScope)
+			}
+			c.scopes[name] = scope
 		} else {
-			c.values[MetaCookieName(cookie.Name)] = cookie.Value
+			delete(c.scopes, name)
 		}
 	}
 	if c.Platform == types.Instagram {
@@ -252,7 +357,138 @@ func (c *Cookies) updateRawIGRoutingCookie(rawCookie string, now time.Time) {
 	remove := (maxAge != nil && *maxAge <= 0) || (maxAge == nil && expired)
 	if remove {
 		delete(c.values, cookieName)
-	} else {
+		delete(c.scopes, cookieName)
+	} else if c.values != nil {
 		c.values[cookieName] = strings.TrimSpace(value)
 	}
+}
+
+func cookieScopeFromSetCookie(cookie *http.Cookie, r *http.Response, now time.Time) (CookieScope, bool) {
+	var requestURL *url.URL
+	if r != nil && r.Request != nil {
+		requestURL = r.Request.URL
+	}
+	path := cookie.Path
+	if path == "" && requestURL != nil {
+		path = defaultCookiePath(requestURL.Path)
+	}
+	expires := cookie.Expires
+	if cookie.MaxAge > 0 {
+		expires = now.Add(time.Duration(cookie.MaxAge) * time.Second)
+	}
+	scope := CookieScope{
+		Path:    path,
+		Secure:  cookie.Secure,
+		Expires: expires,
+	}
+	if domain := normalizeCookieDomain(cookie.Domain); domain != "" {
+		scope.Domain = domain
+		return normalizeCookieScope(scope)
+	}
+	if requestURL != nil {
+		scope.HostOnly = true
+		scope.Host = strings.ToLower(requestURL.Hostname())
+		return normalizeCookieScope(scope)
+	}
+	return CookieScope{}, false
+}
+
+func normalizeCookieScope(scope CookieScope) (CookieScope, bool) {
+	scope.Domain = normalizeCookieDomain(scope.Domain)
+	scope.Host = strings.ToLower(strings.TrimSpace(scope.Host))
+	if scope.Path == "" {
+		scope.Path = "/"
+	} else if !strings.HasPrefix(scope.Path, "/") {
+		scope.Path = "/" + scope.Path
+	}
+	if scope.Domain != "" {
+		scope.HostOnly = false
+		scope.Host = ""
+		return scope, true
+	}
+	if scope.HostOnly && scope.Host != "" {
+		return scope, true
+	}
+	return CookieScope{}, false
+}
+
+func normalizeCookieDomain(domain string) string {
+	return strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+func defaultCookiePath(requestPath string) string {
+	if requestPath == "" || requestPath[0] != '/' {
+		return "/"
+	}
+	lastSlash := strings.LastIndex(requestPath, "/")
+	if lastSlash <= 0 {
+		return "/"
+	}
+	return requestPath[:lastSlash]
+}
+
+func cookiePathMatch(requestPath, cookiePath string) bool {
+	if requestPath == "" {
+		requestPath = "/"
+	}
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	if !strings.HasPrefix(cookiePath, "/") {
+		cookiePath = "/" + cookiePath
+	}
+	if requestPath == cookiePath {
+		return true
+	}
+	if !strings.HasPrefix(requestPath, cookiePath) {
+		return false
+	}
+	if strings.HasSuffix(cookiePath, "/") {
+		return true
+	}
+	return len(requestPath) > len(cookiePath) && requestPath[len(cookiePath)] == '/'
+}
+
+func (scope CookieScope) matches(requestURL *url.URL, host string, now time.Time) bool {
+	if !scope.Expires.IsZero() && !scope.Expires.After(now) {
+		return false
+	}
+	if scope.Secure && requestURL.Scheme != "https" {
+		return false
+	}
+	if scope.Path != "" && !cookiePathMatch(requestURL.Path, scope.Path) {
+		return false
+	}
+	if scope.HostOnly {
+		return scope.Host != "" && strings.EqualFold(host, scope.Host)
+	}
+	return scope.Domain != "" && (host == scope.Domain || strings.HasSuffix(host, "."+scope.Domain))
+}
+
+// CookieHeaderForURL returns the Cookie header value for cookies whose known
+// scope matches the given URL. Cookies without scope information are only
+// included when unknownCookieHost exactly matches the URL host.
+func (c *Cookies) CookieHeaderForURL(u *url.URL, unknownCookieHost string) string {
+	if c == nil || u == nil {
+		return ""
+	}
+	c.lock.RLock()
+	defer c.lock.RUnlock()
+	host := strings.ToLower(u.Hostname())
+	unknownCookieHost = strings.ToLower(strings.TrimSpace(unknownCookieHost))
+	now := time.Now()
+	var out []string
+	for name, value := range c.values {
+		scope, known := c.scopes[name]
+		if known {
+			if !scope.matches(u, host, now) {
+				continue
+			}
+		} else if unknownCookieHost == "" || host != unknownCookieHost {
+			continue
+		}
+		out = append(out, string(name)+"="+value)
+	}
+	slices.Sort(out)
+	return strings.Join(out, "; ")
 }

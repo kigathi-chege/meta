@@ -506,6 +506,20 @@ func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) e
 	if req.URL.Path == "/login.php" {
 		return fmt.Errorf("%w to %s", ErrTokenInvalidatedRedirect, req.URL.String())
 	}
+	if c.parent.GetCookies() != nil {
+		fallbackHost := ""
+		if len(via) > 0 {
+			fallbackHost = via[0].URL.Hostname()
+		}
+		if req.Header == nil {
+			req.Header = http.Header{}
+		}
+		if cookieHeader := c.parent.GetCookies().CookieHeaderForURL(req.URL, fallbackHost); cookieHeader != "" {
+			req.Header.Set("Cookie", cookieHeader)
+		} else {
+			req.Header.Del("Cookie")
+		}
+	}
 	return nil
 }
 

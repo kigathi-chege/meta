@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"maunium.net/go/mautrix/bridgev2"
@@ -267,9 +268,39 @@ func (m *MessengerLiteMethods) convertCookies(rawCookies []RawCookie) *cookies.C
 	newCookies := &cookies.Cookies{Platform: m.client.Platform}
 	newCookies.UpdateValues(make(map[cookies.MetaCookieName]string))
 	for _, raw := range rawCookies {
-		newCookies.Set(cookies.MetaCookieName(raw.Name), raw.Value)
+		name := cookies.MetaCookieName(raw.Name)
+		if scope, ok := rawCookieScope(raw); ok {
+			newCookies.SetWithScope(name, raw.Value, scope)
+		} else {
+			newCookies.Set(name, raw.Value)
+		}
 	}
 	return newCookies
+}
+
+func rawCookieScope(raw RawCookie) (cookies.CookieScope, bool) {
+	if strings.TrimSpace(raw.Domain) == "" {
+		return cookies.CookieScope{}, false
+	}
+	var expires time.Time
+	if raw.ExpiresTimestamp > 0 {
+		if raw.ExpiresTimestamp > 100_000_000_000 {
+			expires = time.UnixMilli(raw.ExpiresTimestamp)
+		} else {
+			expires = time.Unix(raw.ExpiresTimestamp, 0)
+		}
+	}
+	if expires.IsZero() && raw.Expires != "" {
+		if parsed, err := http.ParseTime(raw.Expires); err == nil {
+			expires = parsed
+		}
+	}
+	return cookies.CookieScope{
+		Domain:  raw.Domain,
+		Path:    raw.Path,
+		Secure:  raw.Secure,
+		Expires: expires,
+	}, true
 }
 
 // SessionForAppOptions overrides the parameters of the create_session_for_app
