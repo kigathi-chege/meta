@@ -323,7 +323,7 @@ func (m *MessengerLiteMethods) exchangeMRegNonce(
 	newCookies.UpdateValues(make(map[cookies.MetaCookieName]string))
 	for _, raw := range authResp.SessionCookies {
 		name := cookies.MetaCookieName(raw.Name)
-		if scope, ok := rawCookieScope(raw); ok {
+		if scope, ok := rawCookieScope(raw, m.cookieIssuerHost()); ok {
 			newCookies.SetWithScope(name, raw.Value, scope)
 		} else {
 			newCookies.Set(name, raw.Value)

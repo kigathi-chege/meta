@@ -27,6 +27,10 @@ import (
 	"go.mau.fi/mautrix-meta/pkg/messagix/useragent"
 )
 
+type scopedCookieContextKey struct{}
+
+var scopedCookieKey scopedCookieContextKey
+
 type HTTPClient struct {
 	parent          Client
 	log             *zerolog.Logger
@@ -506,21 +510,28 @@ func (c *HTTPClient) checkHTTPRedirect(req *http.Request, via []*http.Request) e
 	if req.URL.Path == "/login.php" {
 		return fmt.Errorf("%w to %s", ErrTokenInvalidatedRedirect, req.URL.String())
 	}
-	if c.parent.GetCookies() != nil {
-		fallbackHost := ""
-		if len(via) > 0 {
-			fallbackHost = via[0].URL.Hostname()
-		}
+	if c.parent.GetCookies() != nil && len(via) > 0 && via[0].Context().Value(scopedCookieKey) == true {
 		if req.Header == nil {
 			req.Header = http.Header{}
 		}
-		if cookieHeader := c.parent.GetCookies().CookieHeaderForURL(req.URL, fallbackHost); cookieHeader != "" {
+		if cookieHeader := c.parent.GetCookies().CookieHeaderForURL(req.URL, c.cookieFallbackHost()); cookieHeader != "" {
 			req.Header.Set("Cookie", cookieHeader)
 		} else {
 			req.Header.Del("Cookie")
 		}
 	}
 	return nil
+}
+
+func (c *HTTPClient) cookieFallbackHost() string {
+	if c == nil || c.parent == nil {
+		return ""
+	}
+	parsed, err := url.Parse(c.parent.GetEndpoint("base_url"))
+	if err != nil {
+		return ""
+	}
+	return strings.ToLower(parsed.Hostname())
 }
 
 func (c *HTTPClient) MakeRequest(
@@ -629,6 +640,21 @@ func (c *HTTPClient) MakeRequestOnceNoRedirect(ctx context.Context, url string, 
 }
 
 func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Client, requestURL string, method string, headers http.Header, payload []byte, contentType types.ContentType) (*http.Response, []byte, error) {
+	storeCookieHeader := ""
+	if c.parent != nil && c.parent.GetCookies() != nil {
+		storeCookieHeader = c.parent.GetCookies().String()
+	}
+	useScopedCookies := storeCookieHeader != "" && headers.Get("Cookie") == storeCookieHeader
+	scopedCookieHeader := ""
+	if useScopedCookies {
+		if parsedURL, err := url.Parse(requestURL); err == nil {
+			scopedCookieHeader = c.parent.GetCookies().CookieHeaderForURL(parsedURL, c.cookieFallbackHost())
+		}
+		if scopedCookieHeader != "" {
+			ctx = context.WithValue(ctx, scopedCookieKey, true)
+		}
+	}
+
 	newRequest, err := http.NewRequestWithContext(ctx, method, requestURL, bytes.NewBuffer(payload))
 	if err != nil {
 		return nil, nil, err
@@ -639,6 +665,16 @@ func (c *HTTPClient) makeRequestOnce(ctx context.Context, httpClient *http.Clien
 	}
 
 	newRequest.Header = headers
+	if useScopedCookies {
+		if newRequest.Header == nil {
+			newRequest.Header = http.Header{}
+		}
+		if scopedCookieHeader != "" {
+			newRequest.Header.Set("Cookie", scopedCookieHeader)
+		} else {
+			newRequest.Header.Del("Cookie")
+		}
+	}
 
 	response, err := httpClient.Do(newRequest)
 	defer func() {

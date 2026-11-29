@@ -66,8 +66,8 @@ func newRedirectTestClient(parent Client, handler func(*http.Request) *http.Resp
 func redirectTestCookies() *cookies.Cookies {
 	c := &cookies.Cookies{Platform: types.Facebook}
 	c.UpdateValues(nil)
-	c.SetWithScope(cookies.FBCookieXS, "xs-secret", cookies.CookieScope{Domain: ".facebook.com", Path: "/", Secure: true})
-	c.SetWithScope(cookies.FBCookieCUser, "123", cookies.CookieScope{Domain: "facebook.com", Path: "/"})
+	c.SetWithScope(cookies.FBCookieXS, "xs-secret", cookies.CookieScope{Domain: ".facebook.com", Path: "/", Secure: true, Issuer: "www.facebook.com"})
+	c.SetWithScope(cookies.FBCookieCUser, "123", cookies.CookieScope{Domain: "facebook.com", Path: "/", Issuer: "www.facebook.com"})
 	c.SetWithScope(cookies.MetaCookieDatr, "host-only", cookies.CookieScope{HostOnly: true, Host: "www.facebook.com", Path: "/", Secure: true})
 	c.Set(cookies.FBCookieSB, "unknown")
 	return c
@@ -219,4 +219,86 @@ func TestDeletedSessionCookieStaysTokenInvalidated(t *testing.T) {
 	if len(requests) != 1 {
 		t.Fatalf("deleted-cookie redirect was followed to %d requests", len(requests))
 	}
+}
+
+func TestUnauthenticatedRedirectDoesNotGainCookies(t *testing.T) {
+	parent := &redirectTestParent{log: zerolog.Nop(), platform: types.Facebook, cookies: redirectTestCookies()}
+	var requests []*http.Request
+	hc := newRedirectTestClient(parent, func(request *http.Request) *http.Response {
+		requests = append(requests, request)
+		switch request.URL.Hostname() {
+		case "www.facebook.com":
+			return redirectTestResponse(request, http.StatusFound, "https://web.facebook.com/messages", "", nil)
+		default:
+			return redirectTestResponse(request, http.StatusOK, "", "ok", nil)
+		}
+	})
+
+	_, _, err := hc.MakeRequestOnce(
+		context.Background(),
+		"https://www.facebook.com/messages",
+		http.MethodGet,
+		hc.BuildHeaders(false, true),
+		nil,
+		types.NONE,
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("expected 2 requests, got %d", len(requests))
+	}
+	for i, request := range requests {
+		if got := request.Header.Get("Cookie"); got != "" {
+			t.Fatalf("unauthenticated request %d gained cookies %q", i, got)
+		}
+	}
+}
+
+func TestInitialRequestUsesCookieScope(t *testing.T) {
+	parent := &redirectTestParent{log: zerolog.Nop(), platform: types.Facebook, cookies: redirectTestCookies()}
+	var requests []*http.Request
+	hc := newRedirectTestClient(parent, func(request *http.Request) *http.Response {
+		requests = append(requests, request)
+		return redirectTestResponse(request, http.StatusOK, "", "ok", nil)
+	})
+
+	_, _, err := hc.MakeRequestOnce(
+		context.Background(),
+		"https://web.facebook.com/messages",
+		http.MethodGet,
+		hc.BuildHeaders(true, true),
+		nil,
+		types.NONE,
+	)
+	if err != nil {
+		t.Fatalf("request failed: %v", err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("expected 1 request, got %d", len(requests))
+	}
+	got := cookieNames(requests[0].Header.Get("Cookie"))
+	for _, name := range []string{"xs", "c_user"} {
+		if !got[name] {
+			t.Fatalf("initial sibling request missing scoped cookie %q in %q", name, requests[0].Header.Get("Cookie"))
+		}
+	}
+	for _, name := range []string{"datr", "sb"} {
+		if got[name] {
+			t.Fatalf("initial sibling request leaked out-of-scope cookie %q in %q", name, requests[0].Header.Get("Cookie"))
+		}
+	}
+}
+
+func cookieNames(header string) map[string]bool {
+	out := make(map[string]bool)
+	for _, part := range strings.Split(header, ";") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		name, _, _ := strings.Cut(part, "=")
+		out[name] = true
+	}
+	return out
 }

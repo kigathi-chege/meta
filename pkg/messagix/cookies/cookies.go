@@ -4,12 +4,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 
 	"go.mau.fi/mautrix-meta/pkg/messagix/types"
 )
@@ -60,6 +63,7 @@ type CookieScope struct {
 	Path     string    `json:"path,omitempty"`
 	Secure   bool      `json:"secure,omitempty"`
 	Expires  time.Time `json:"expires,omitempty"`
+	Issuer   string    `json:"issuer,omitempty"`
 }
 
 type Cookies struct {
@@ -123,6 +127,7 @@ func (c *Cookies) String() string {
 	for k, v := range c.values {
 		out = append(out, fmt.Sprintf("%s=%s", k, v))
 	}
+	slices.Sort(out)
 	return strings.Join(out, "; ")
 }
 
@@ -221,20 +226,20 @@ func (c *Cookies) Set(key MetaCookieName, value string) {
 }
 
 func (c *Cookies) SetWithScope(key MetaCookieName, value string, scope CookieScope) {
+	normalized, ok := normalizeCookieScope(scope)
+	if !ok || !cookieScopeAccepted(normalized) {
+		return
+	}
 	c.lock.Lock()
 	defer c.lock.Unlock()
 	if c.values == nil {
 		c.values = make(map[MetaCookieName]string)
 	}
 	c.values[key] = value
-	if normalized, ok := normalizeCookieScope(scope); ok {
-		if c.scopes == nil {
-			c.scopes = make(map[MetaCookieName]CookieScope)
-		}
-		c.scopes[key] = normalized
-	} else {
-		delete(c.scopes, key)
+	if c.scopes == nil {
+		c.scopes = make(map[MetaCookieName]CookieScope)
 	}
+	c.scopes[key] = normalized
 }
 
 func (c *Cookies) CopyFrom(other *Cookies) {
@@ -305,8 +310,12 @@ func (c *Cookies) UpdateFromResponse(r *http.Response) {
 			delete(c.scopes, name)
 			continue
 		}
+		scope, hasScope := cookieScopeFromSetCookie(cookie, r, now)
+		if hasScope && !cookieScopeAccepted(scope) {
+			continue
+		}
 		c.values[name] = cookie.Value
-		if scope, ok := cookieScopeFromSetCookie(cookie, r, now); ok {
+		if hasScope {
 			if c.scopes == nil {
 				c.scopes = make(map[MetaCookieName]CookieScope)
 			}
@@ -381,6 +390,9 @@ func cookieScopeFromSetCookie(cookie *http.Cookie, r *http.Response, now time.Ti
 		Secure:  cookie.Secure,
 		Expires: expires,
 	}
+	if requestURL != nil {
+		scope.Issuer = strings.ToLower(requestURL.Hostname())
+	}
 	if domain := normalizeCookieDomain(cookie.Domain); domain != "" {
 		scope.Domain = domain
 		return normalizeCookieScope(scope)
@@ -395,7 +407,8 @@ func cookieScopeFromSetCookie(cookie *http.Cookie, r *http.Response, now time.Ti
 
 func normalizeCookieScope(scope CookieScope) (CookieScope, bool) {
 	scope.Domain = normalizeCookieDomain(scope.Domain)
-	scope.Host = strings.ToLower(strings.TrimSpace(scope.Host))
+	scope.Host = normalizeCookieHost(scope.Host)
+	scope.Issuer = normalizeCookieHost(scope.Issuer)
 	if scope.Path == "" {
 		scope.Path = "/"
 	} else if !strings.HasPrefix(scope.Path, "/") {
@@ -404,9 +417,15 @@ func normalizeCookieScope(scope CookieScope) (CookieScope, bool) {
 	if scope.Domain != "" {
 		scope.HostOnly = false
 		scope.Host = ""
+		if scope.Issuer == "" {
+			return CookieScope{}, false
+		}
 		return scope, true
 	}
 	if scope.HostOnly && scope.Host != "" {
+		if scope.Issuer == "" {
+			scope.Issuer = scope.Host
+		}
 		return scope, true
 	}
 	return CookieScope{}, false
@@ -414,6 +433,10 @@ func normalizeCookieScope(scope CookieScope) (CookieScope, bool) {
 
 func normalizeCookieDomain(domain string) string {
 	return strings.Trim(strings.ToLower(strings.TrimSpace(domain)), ".")
+}
+
+func normalizeCookieHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
 }
 
 func defaultCookiePath(requestPath string) string {
@@ -427,67 +450,109 @@ func defaultCookiePath(requestPath string) string {
 	return requestPath[:lastSlash]
 }
 
-func cookiePathMatch(requestPath, cookiePath string) bool {
-	if requestPath == "" {
-		requestPath = "/"
+func cookieIssuerURL(issuer string) *url.URL {
+	host := issuer
+	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
+		host = "[" + host + "]"
 	}
-	if cookiePath == "" {
-		cookiePath = "/"
-	}
-	if !strings.HasPrefix(cookiePath, "/") {
-		cookiePath = "/" + cookiePath
-	}
-	if requestPath == cookiePath {
-		return true
-	}
-	if !strings.HasPrefix(requestPath, cookiePath) {
-		return false
-	}
-	if strings.HasSuffix(cookiePath, "/") {
-		return true
-	}
-	return len(requestPath) > len(cookiePath) && requestPath[len(cookiePath)] == '/'
+	return &url.URL{Scheme: "https", Host: host}
 }
 
-func (scope CookieScope) matches(requestURL *url.URL, host string, now time.Time) bool {
-	if !scope.Expires.IsZero() && !scope.Expires.After(now) {
+func cookieScopeAccepted(scope CookieScope) bool {
+	issuer := scope.Issuer
+	if issuer == "" {
+		if !scope.HostOnly {
+			return false
+		}
+		issuer = scope.Host
+	}
+	if issuer == "" {
 		return false
 	}
-	if scope.Secure && requestURL.Scheme != "https" {
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
 		return false
 	}
-	if scope.Path != "" && !cookiePathMatch(requestURL.Path, scope.Path) {
-		return false
+	cookie := &http.Cookie{
+		Name:    "scope-check",
+		Value:   "1",
+		Path:    scope.Path,
+		Secure:  scope.Secure,
+		Expires: scope.Expires,
 	}
-	if scope.HostOnly {
-		return scope.Host != "" && strings.EqualFold(host, scope.Host)
+	if scope.Domain != "" {
+		cookie.Domain = scope.Domain
 	}
-	return scope.Domain != "" && (host == scope.Domain || strings.HasSuffix(host, "."+scope.Domain))
+	jar.SetCookies(cookieIssuerURL(issuer), []*http.Cookie{cookie})
+	checkURL := &url.URL{Scheme: "https", Host: issuer, Path: scope.Path}
+	if checkURL.Path == "" {
+		checkURL.Path = "/"
+	}
+	for _, sent := range jar.Cookies(checkURL) {
+		if sent.Name == cookie.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // CookieHeaderForURL returns the Cookie header value for cookies whose known
-// scope matches the given URL. Cookies without scope information are only
-// included when unknownCookieHost exactly matches the URL host.
+// scope matches the given URL. Scope matching is delegated to net/http's
+// cookiejar so domain, public-suffix, path, secure and expiry rules stay
+// aligned with the standard library. Cookies without scope information are
+// only included when unknownCookieHost exactly matches the URL host.
 func (c *Cookies) CookieHeaderForURL(u *url.URL, unknownCookieHost string) string {
-	if c == nil || u == nil {
+	if c == nil || u == nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
 	c.lock.RLock()
 	defer c.lock.RUnlock()
-	host := strings.ToLower(u.Hostname())
-	unknownCookieHost = strings.ToLower(strings.TrimSpace(unknownCookieHost))
-	now := time.Now()
-	var out []string
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		return ""
+	}
 	for name, value := range c.values {
 		scope, known := c.scopes[name]
-		if known {
-			if !scope.matches(u, host, now) {
-				continue
-			}
-		} else if unknownCookieHost == "" || host != unknownCookieHost {
+		if !known {
 			continue
 		}
-		out = append(out, string(name)+"="+value)
+		issuer := scope.Issuer
+		if issuer == "" && scope.HostOnly {
+			issuer = scope.Host
+		}
+		if issuer == "" {
+			continue
+		}
+		cookie := &http.Cookie{
+			Name:    string(name),
+			Value:   value,
+			Path:    scope.Path,
+			Secure:  scope.Secure,
+			Expires: scope.Expires,
+		}
+		if scope.Domain != "" {
+			cookie.Domain = scope.Domain
+		}
+		jar.SetCookies(cookieIssuerURL(issuer), []*http.Cookie{cookie})
+	}
+	sent := make(map[string]struct{})
+	for _, cookie := range jar.Cookies(u) {
+		sent[cookie.Name] = struct{}{}
+	}
+	host := strings.ToLower(u.Hostname())
+	unknownCookieHost = strings.ToLower(strings.TrimSpace(unknownCookieHost))
+	var out []string
+	for name, value := range c.values {
+		if _, ok := sent[string(name)]; ok {
+			out = append(out, string(name)+"="+value)
+			continue
+		}
+		if _, known := c.scopes[name]; known {
+			continue
+		}
+		if unknownCookieHost != "" && host == unknownCookieHost {
+			out = append(out, string(name)+"="+value)
+		}
 	}
 	slices.Sort(out)
 	return strings.Join(out, "; ")

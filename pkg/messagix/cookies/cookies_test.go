@@ -104,11 +104,11 @@ func mustParseURL(t *testing.T, raw string) *url.URL {
 func TestCookieHeaderForURLScopesCookies(t *testing.T) {
 	c := &Cookies{Platform: types.Facebook}
 	c.UpdateValues(nil)
-	c.SetWithScope(FBCookieXS, "xs-secret", CookieScope{Domain: ".facebook.com", Path: "/", Secure: true})
-	c.SetWithScope(FBCookieCUser, "123", CookieScope{Domain: "facebook.com", Path: "/"})
+	c.SetWithScope(FBCookieXS, "xs-secret", CookieScope{Domain: ".facebook.com", Path: "/", Secure: true, Issuer: "www.facebook.com"})
+	c.SetWithScope(FBCookieCUser, "123", CookieScope{Domain: "facebook.com", Path: "/", Issuer: "www.facebook.com"})
 	c.SetWithScope(MetaCookieDatr, "host-only", CookieScope{HostOnly: true, Host: "www.facebook.com", Path: "/", Secure: true})
-	c.SetWithScope(FBCookieWindowDimensions, "800x600", CookieScope{Domain: ".facebook.com", Path: "/messages", Secure: true})
-	c.SetWithScope(FBCookieFR, "expired", CookieScope{Domain: ".facebook.com", Path: "/", Expires: time.Now().Add(-time.Hour)})
+	c.SetWithScope(FBCookieWindowDimensions, "800x600", CookieScope{Domain: ".facebook.com", Path: "/messages", Secure: true, Issuer: "www.facebook.com"})
+	c.SetWithScope(FBCookieFR, "expired", CookieScope{Domain: ".facebook.com", Path: "/", Expires: time.Now().Add(-time.Hour), Issuer: "www.facebook.com"})
 	c.Set(FBCookieSB, "unknown")
 
 	tests := []struct {
@@ -207,7 +207,7 @@ func TestUpdateFromResponseStoresCookieScope(t *testing.T) {
 func TestCookiesJSONPreservesScopeAndReadsLegacyMap(t *testing.T) {
 	c := &Cookies{Platform: types.Facebook}
 	c.UpdateValues(nil)
-	c.SetWithScope(FBCookieXS, "xs-secret", CookieScope{Domain: ".facebook.com", Path: "/", Secure: true})
+	c.SetWithScope(FBCookieXS, "xs-secret", CookieScope{Domain: ".facebook.com", Path: "/", Secure: true, Issuer: "www.facebook.com"})
 
 	data, err := json.Marshal(c)
 	if err != nil {
@@ -236,5 +236,27 @@ func TestCookiesJSONPreservesScopeAndReadsLegacyMap(t *testing.T) {
 	}
 	if got := legacy.CookieHeaderForURL(mustParseURL(t, "https://www.facebook.com/messages"), "www.facebook.com"); !strings.Contains(got, "xs=legacy") {
 		t.Fatalf("legacy cookies missing on origin host: %q", got)
+	}
+}
+
+func TestCookieScopeRejectsInvalidDomainAndPublicSuffix(t *testing.T) {
+	c := &Cookies{Platform: types.Facebook}
+	c.UpdateValues(nil)
+	c.SetWithScope(FBCookieXS, "public-suffix", CookieScope{Domain: "com", Issuer: "www.facebook.com", Path: "/"})
+	c.SetWithScope(FBCookieCUser, "wrong-origin", CookieScope{Domain: "example.com", Issuer: "www.facebook.com", Path: "/"})
+	c.SetWithScope(MetaCookieDatr, "valid", CookieScope{Domain: ".facebook.com", Issuer: "www.facebook.com", Path: "/"})
+
+	for _, target := range []string{"https://web.facebook.com/messages", "https://example.com/"} {
+		got := cookieHeaderMap(t, c.CookieHeaderForURL(mustParseURL(t, target), ""))
+		if _, ok := got["xs"]; ok {
+			t.Fatalf("public-suffix cookie sent to %s: %v", target, got)
+		}
+		if _, ok := got["c_user"]; ok {
+			t.Fatalf("wrong-origin cookie sent to %s: %v", target, got)
+		}
+	}
+	got := cookieHeaderMap(t, c.CookieHeaderForURL(mustParseURL(t, "https://web.facebook.com/messages"), ""))
+	if got["datr"] != "valid" {
+		t.Fatalf("valid scoped cookie missing: %v", got)
 	}
 }

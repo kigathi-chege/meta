@@ -269,7 +269,7 @@ func (m *MessengerLiteMethods) convertCookies(rawCookies []RawCookie) *cookies.C
 	newCookies.UpdateValues(make(map[cookies.MetaCookieName]string))
 	for _, raw := range rawCookies {
 		name := cookies.MetaCookieName(raw.Name)
-		if scope, ok := rawCookieScope(raw); ok {
+		if scope, ok := rawCookieScope(raw, m.cookieIssuerHost()); ok {
 			newCookies.SetWithScope(name, raw.Value, scope)
 		} else {
 			newCookies.Set(name, raw.Value)
@@ -278,7 +278,18 @@ func (m *MessengerLiteMethods) convertCookies(rawCookies []RawCookie) *cookies.C
 	return newCookies
 }
 
-func rawCookieScope(raw RawCookie) (cookies.CookieScope, bool) {
+func (m *MessengerLiteMethods) cookieIssuerHost() string {
+	if m == nil || m.client == nil {
+		return ""
+	}
+	issuer, err := url.Parse(m.client.GetEndpoint("base_url"))
+	if err != nil {
+		return ""
+	}
+	return issuer.Hostname()
+}
+
+func rawCookieScope(raw RawCookie, issuer string) (cookies.CookieScope, bool) {
 	if strings.TrimSpace(raw.Domain) == "" {
 		return cookies.CookieScope{}, false
 	}
@@ -300,6 +311,7 @@ func rawCookieScope(raw RawCookie) (cookies.CookieScope, bool) {
 		Path:    raw.Path,
 		Secure:  raw.Secure,
 		Expires: expires,
+		Issuer:  issuer,
 	}, true
 }
 
